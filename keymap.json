@@ -1,0 +1,91 @@
+{
+  "device": {
+    "vendor_id": 4489,
+    "product_id": 34880,
+    "keys": 12,
+    "knobs": 3
+  },
+  "layers": [
+    {
+      "name": "Shortcuts",
+      "led": { "mode": "steady", "color": "blue" },
+      "bindings": {
+        "k1": "ctrl+c",
+        "k2": "ctrl+v",
+        "k3": "ctrl+x",
+        "k4": "ctrl+z",
+        "k5": "ctrl+y",
+        "k6": "ctrl+s",
+        "k7": "ctrl+f",
+        "k8": "ctrl+a",
+        "k9": "ctrl+shift+tab",
+        "k10": "ctrl+tab",
+        "k11": "win+shift+s",
+        "k12": "win+l",
+        "knob1_ccw": "media:volume_down",
+        "knob1_press": "media:mute",
+        "knob1_cw": "media:volume_up",
+        "knob2_ccw": { "type": "mouse", "action": "wheel", "delta": 3 },
+        "knob2_press": { "type": "mouse", "action": "click", "button": "middle" },
+        "knob2_cw": { "type": "mouse", "action": "wheel", "delta": -3 },
+        "knob3_ccw": "ctrl+minus",
+        "knob3_press": "ctrl+0",
+        "knob3_cw": "ctrl+equal"
+      }
+    },
+    {
+      "name": "Media",
+      "led": { "mode": "steady", "color": "cyan" },
+      "bindings": {
+        "k1": "media:previous",
+        "k2": "media:play_pause",
+        "k3": "media:next",
+        "k4": "media:stop",
+        "k5": "media:mute",
+        "k6": "media:volume_down",
+        "k7": "media:volume_up",
+        "k8": "media:brightness_down",
+        "k9": "media:brightness_up",
+        "k10": "media:calculator",
+        "k11": "alt+left",
+        "k12": "alt+right",
+        "knob1_ccw": "media:volume_down",
+        "knob1_press": "media:mute",
+        "knob1_cw": "media:volume_up",
+        "knob2_ccw": "media:previous",
+        "knob2_press": "media:play_pause",
+        "knob2_cw": "media:next",
+        "knob3_ccw": { "type": "mouse", "action": "wheel", "delta": 3 },
+        "knob3_press": { "type": "mouse", "action": "click", "button": "middle" },
+        "knob3_cw": { "type": "mouse", "action": "wheel", "delta": -3 }
+      }
+    },
+    {
+      "name": "Navigation",
+      "led": { "mode": "steady", "color": "purple" },
+      "bindings": {
+        "k1": "home",
+        "k2": "end",
+        "k3": "pageup",
+        "k4": "pagedown",
+        "k5": "left",
+        "k6": "up",
+        "k7": "down",
+        "k8": "right",
+        "k9": "backspace",
+        "k10": "delete",
+        "k11": "enter",
+        "k12": "esc",
+        "knob1_ccw": "ctrl+shift+tab",
+        "knob1_press": "ctrl+w",
+        "knob1_cw": "ctrl+tab",
+        "knob2_ccw": "up",
+        "knob2_press": "enter",
+        "knob2_cw": "down",
+        "knob3_ccw": "left",
+        "knob3_press": "home",
+        "knob3_cw": "right"
+      }
+    }
+  ]
+}
