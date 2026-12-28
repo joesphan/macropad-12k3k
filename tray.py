@@ -86,6 +86,18 @@ NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
 NIF_SHOWTIP = 0x00000080
 NOTIFYICON_VERSION_4 = 4
+MF_STRING = 0x00000000
+MF_GRAYED = 0x00000001
+MF_CHECKED = 0x00000008
+MF_SEPARATOR = 0x00000800
+TPM_RIGHTBUTTON = 0x0002
+TPM_RETURNCMD = 0x0100
+WM_NULL = 0x0000
+MENU_SHOW_CHEAT = 1
+MENU_SETTINGS = 2
+MENU_WRITE_KEYMAP = 3
+MENU_STARTUP = 4
+MENU_QUIT = 5
 RIDEV_INPUTSINK = 0x00000100
 RIDI_DEVICENAME = 0x20000007
 RID_INPUT = 0x10000003
@@ -233,6 +245,16 @@ user32.MessageBoxW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.UINT]
 user32.MessageBoxW.restype = ctypes.c_int
 user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
 user32.FindWindowW.restype = wt.HWND
+user32.CreatePopupMenu.argtypes = []
+user32.CreatePopupMenu.restype = wt.HMENU
+user32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+user32.AppendMenuW.restype = wt.BOOL
+user32.TrackPopupMenuEx.argtypes = [wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int, wt.HWND, ctypes.c_void_p]
+user32.TrackPopupMenuEx.restype = wt.UINT
+user32.DestroyMenu.argtypes = [wt.HMENU]
+user32.DestroyMenu.restype = wt.BOOL
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.SetForegroundWindow.restype = wt.BOOL
 shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
 shell32.Shell_NotifyIconW.restype = wt.BOOL
 kernel32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
@@ -670,6 +692,47 @@ class WinTray(threading.Thread):
             log.exception("window procedure error")
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
+    def _show_context_menu(self, x: int, y: int) -> None:
+        """Native Win32 popup menu; dismisses reliably when clicking away."""
+        self.app.post_ui(("hover_hide",))
+        startup_enabled = is_startup_enabled()
+        hmenu = user32.CreatePopupMenu()
+        if not hmenu:
+            log.warning("CreatePopupMenu failed: %s", ctypes.get_last_error())
+            return
+        try:
+            if self.app.layer is None:
+                status = "Active layer: press a pad key to sync"
+            else:
+                status = f"Active layer: {self.app.layer} — {self.app.layer_name(self.app.layer)} (last pad key)"
+            user32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, status)
+            user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(hmenu, MF_STRING, MENU_SHOW_CHEAT, "Show cheat sheet")
+            user32.AppendMenuW(hmenu, MF_STRING, MENU_SETTINGS, "Open settings…")
+            user32.AppendMenuW(hmenu, MF_STRING, MENU_WRITE_KEYMAP, "Write keymap.json to pad (USB)…")
+            user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(hmenu, MF_STRING | (MF_CHECKED if startup_enabled else 0),
+                               MENU_STARTUP, "Start with Windows")
+            user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(hmenu, MF_STRING, MENU_QUIT, "Quit")
+            if not user32.SetForegroundWindow(self.hwnd):
+                log.debug("SetForegroundWindow before menu failed: %s", ctypes.get_last_error())
+            cmd = int(user32.TrackPopupMenuEx(
+                hmenu, TPM_RIGHTBUTTON | TPM_RETURNCMD, int(x), int(y), self.hwnd, None))
+            user32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
+        finally:
+            user32.DestroyMenu(hmenu)
+        if cmd == MENU_SHOW_CHEAT:
+            self.app.post_ui(("show_cheat",))
+        elif cmd == MENU_SETTINGS:
+            self.app.post_ui(("open_settings",))
+        elif cmd == MENU_WRITE_KEYMAP:
+            self.app.post_ui(("write_keymap",))
+        elif cmd == MENU_STARTUP:
+            self.app.post_ui(("toggle_startup", not startup_enabled))
+        elif cmd == MENU_QUIT:
+            self.app.post_ui(("quit",))
+
     def _on_tray_callback(self, lparam: int) -> None:
         event = int(lparam) & 0xFFFF
         log.debug("tray callback event %#x", event)
@@ -677,7 +740,7 @@ class WinTray(threading.Thread):
             self.app.post_ui(("show_cheat",))
         elif event in (WM_RBUTTONUP, WM_CONTEXTMENU):
             x, y = _cursor_pos()
-            self.app.post_ui(("menu", x, y))
+            self._show_context_menu(x, y)
         elif event == NIN_POPUPOPEN:
             self.app.post_ui(("hover_show",))
         elif event == NIN_POPUPCLOSE:
@@ -1210,7 +1273,7 @@ class SettingsWindow:
                      font=("Segoe UI", 12 if is_big else 9, "bold")).pack(anchor="w")
             for action in tray_layers.KNOB_ACTIONS:
                 control = f"{prefix}_{action}"
-                btn = tk.Button(panel, text=control, width=22 if is_big else 18, height=1,
+                btn = tk.Button(panel, text=control, width=22 if is_big else 18, height=2,
                                 justify="left", anchor="w", bg="#ffffff", activebackground="#e3ecf7",
                                 command=lambda control=control: self._edit(control))
                 btn.pack(fill="x", pady=1)
@@ -1267,10 +1330,9 @@ class SettingsWindow:
                 number = tray_layers.display_key_number(control)
                 text = f"Key {number}\n{label}"
             else:
-                prefix, _, action = control.rpartition("_")
-                knob_label = next((lbl for p, lbl, _big, _size in tray_layers.KNOBS if p == prefix), prefix)
+                _prefix, _, action = control.rpartition("_")
                 glyph = tray_layers.KNOB_ACTION_GLYPH.get(action, "")
-                text = f"{glyph} {action.upper()} · {knob_label}\n{label}"
+                text = f"{glyph} {action.upper()}\n{label}"
             btn.configure(text=text)
         self.win.lift()
 
@@ -1410,10 +1472,12 @@ class TrayApp:
             self.cheat.show(self.layer)
         elif kind == "hover_hide":
             self.cheat.hide()
-        elif kind == "menu":
-            self.show_menu(event[1], event[2])
         elif kind == "open_settings":
             self.open_settings()
+        elif kind == "toggle_startup":
+            self._toggle_startup(bool(event[1]))
+        elif kind == "write_keymap":
+            self.write_keymap_async()
         elif kind == "layer_changed":
             if self.cheat is not None and self.cheat._visible:
                 self.cheat.show(self.layer, auto_hide_ms=6000)
@@ -1465,30 +1529,6 @@ class TrayApp:
             except tk.TclError:
                 pass
         self.settings = SettingsWindow(self)
-
-    def show_menu(self, x: int, y: int) -> None:
-        self.cheat.hide()
-        menu = tk.Menu(self.root, tearoff=0)
-        if self.layer is None:
-            menu.add_command(label="Active layer: press a pad key to sync", state="disabled")
-        else:
-            menu.add_command(label=f"Active layer: {self.layer} — {self.layer_name(self.layer)} (last pad key)",
-                             state="disabled")
-        menu.add_separator()
-        menu.add_command(label="Show cheat sheet", command=lambda: self.cheat.show(self.layer, auto_hide_ms=8000))
-        menu.add_command(label="Open settings…", command=self.open_settings)
-        menu.add_command(label="Write keymap.json to pad (USB)…", command=self.write_keymap_async)
-        menu.add_separator()
-        startup_var = tk.BooleanVar(value=is_startup_enabled())
-        self._menu_startup_var = startup_var
-        menu.add_checkbutton(label="Start with Windows", variable=startup_var,
-                             command=lambda: self._toggle_startup(startup_var.get()))
-        menu.add_separator()
-        menu.add_command(label="Quit", command=self.quit)
-        try:
-            menu.tk_popup(x, y)
-        finally:
-            menu.grab_release()
 
     def _toggle_startup(self, enable: bool) -> None:
         try:
