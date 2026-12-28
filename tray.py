@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
-"""Windows tray agent + key/macro editor for the 12-key / 3-knob macropad.
+"""Windows tray companion and key/macro editor for the 12-key / 3-knob macropad.
 
-Why this app exists
--------------------
-The pad's firmware cannot be asked which hardware layer is live. Its side
-Layer button only switches an internal index that is invisible to the PC.
-So the pad is programmed once with phantom F-key signals (all three hardware
-layers identical), and this tray agent owns the three modes:
+The pad itself owns the three hardware layers and its side Layer button; the
+3 layer LED indicators and the RGB backlight (blue/cyan/purple) are the truth.
+The firmware does not report the active layer to the PC, so the tray starts as
+"?" and follows the hardware layer as soon as it sees a key / knob action.
 
-* the tray icon shows the current mode (and changes colour with it);
-* hovering the icon shows a cheat sheet;
-* clicking the icon cycles modes (Ctrl+Alt+Space does too);
-* right-click opens the menu and the title/macro editor;
-* the editor writes keymap.json and changes take effect immediately.
+The tray:
+  * shows the last observed layer (coloured circle with its number);
+  * shows a cheat sheet on hover, laid out like the physical pad (manual
+    layout rotated 90 degrees counter-clockwise: 3 knobs over a 4x3 key grid);
+  * opens Settings to reassign keys and knob actions. Edits are written to the
+    pad over the USB config channel and saved to keymap.json;
+  * can write the full keymap to the pad from the menu.
 
-If the pad still has its native keymap (hardware-keymap.json), run the tray
-menu item "Reprogram pad for modes (USB)…" or:
+The pad is oriented like this:
 
-    python mpad.py apply signal-keymap.json
+    [Knob 1 small] [Knob 2 small] [Knob 3 BIG]
+    [Key 1]        [Key 2]        [Key 3]
+    [Key 4]        [Key 5]        [Key 6]
+    [Key 7]        [Key 8]        [Key 9]
+    [Key 10]       [Key 11]       [Key 12]
 
-The side Layer button no longer changes modes; all three hardware layers are
-flashed with the same signal map. Run `python mpad.py apply hardware-keymap.json`
-to restore native hardware layers (the tray agent then has no effect).
+Firmware slot names follow the unrotated vendor manual; tray_layers.KEY_ROWS
+maps positions to slot names.
 """
 
 from __future__ import annotations
@@ -45,26 +47,18 @@ from tkinter import messagebox, ttk
 
 import mpad
 import tray_actions
-import tray_signals
+import tray_layers
 
 ROOT = Path(__file__).resolve().parent
 KEYMAP_PATH = ROOT / "keymap.json"
-SIGNAL_KEYMAP_PATH = ROOT / "signal-keymap.json"
-HARDWARE_KEYMAP_PATH = ROOT / "hardware-keymap.json"
-STATE_PATH = ROOT / ".tray-state.json"
 LOG_PATH = ROOT / "tray.log"
 ICON_DIR = ROOT / ".tray-icons"
 
 APP_NAME = "Macropad Tray"
 APP_MUTEX = "Local\\MacropadTrayAgentV1"
-HOTKEY_CYCLE_ID = 1
-MOD_ALT = 0x0001
-MOD_CONTROL = 0x0002
-MOD_NOREPEAT = 0x4000
-VK_SPACE = 0x20
 
 LAYER_COLORS = {1: "#2f81f7", 2: "#17b3c6", 3: "#a855f7"}
-LAYER_HEX = {1: "#2f81f7", 2: "#17b3c6", 3: "#a855f7"}
+UNKNOWN_COLOR = "#7b8794"
 DEFAULT_LAYER_NAMES = {1: "Shortcuts", 2: "Media", 3: "Navigation"}
 
 # Window / tray constants
@@ -73,8 +67,8 @@ WM_TRAY = WM_APP + 10
 WM_UPDATE_TRAY = WM_APP + 11
 WM_SHOW_SETTINGS = WM_APP + 12
 WM_INPUT = 0x00FF
-WM_HOTKEY = 0x0312
 WM_CLOSE = 0x0010
+WM_DESTROY = 0x0002
 WM_USER = 0x0400
 NIN_SELECT = WM_USER + 0
 NIN_KEYSELECT = WM_USER + 1
@@ -91,15 +85,20 @@ NIF_MESSAGE = 0x00000001
 NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
 NIF_SHOWTIP = 0x00000080
-NIF_STATE = 0x00000008
-NIS_HIDDEN = 0x00000001
 NOTIFYICON_VERSION_4 = 4
 RIDEV_INPUTSINK = 0x00000100
 RIDI_DEVICENAME = 0x20000007
 RID_INPUT = 0x10000003
 RIM_TYPEKEYBOARD = 1
-HWND_MESSAGE = None
+RIM_TYPEHID = 2
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+
 SPI_GETWORKAREA = 0x0030
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+VK_SPACE = 0x20
 
 # ---------------------------------------------------------------------------
 # Win32 bindings
@@ -112,9 +111,6 @@ gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
-
-WM_DESTROY = 0x0002
-WM_CLOSE = 0x0010
 
 
 class WNDCLASSEXW(ctypes.Structure):
@@ -204,7 +200,6 @@ user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.DefWindowProcW.restype = LRESULT
 user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
 user32.RegisterClassExW.restype = wt.ATOM
-user32.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
 user32.CreateWindowExW.argtypes = [
     wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int,
     ctypes.c_int, ctypes.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID,
@@ -224,9 +219,6 @@ user32.GetRawInputDeviceInfoW.argtypes = [wt.HANDLE, wt.UINT, ctypes.c_void_p, c
 user32.GetRawInputDeviceInfoW.restype = wt.UINT
 user32.RegisterRawInputDevices.argtypes = [ctypes.POINTER(RAWINPUTDEVICE), wt.UINT, wt.UINT]
 user32.RegisterRawInputDevices.restype = wt.BOOL
-user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
-user32.RegisterHotKey.restype = wt.BOOL
-user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
 user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 user32.GetCursorPos.restype = wt.BOOL
 user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
@@ -245,14 +237,8 @@ shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
 shell32.Shell_NotifyIconW.restype = wt.BOOL
 kernel32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
 kernel32.CreateMutexW.restype = wt.HANDLE
-kernel32.GetLastError.restype = wt.DWORD
 kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wt.HMODULE
-gdi32.GetDeviceCaps.argtypes = [wt.HDC, ctypes.c_int]
-gdi32.GetDeviceCaps.restype = ctypes.c_int
-user32.GetDC.argtypes = [wt.HWND]
-user32.GetDC.restype = wt.HDC
-user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
 
 
 def _cursor_pos() -> tuple[int, int]:
@@ -290,7 +276,6 @@ def setup_logging(verbose: bool = False) -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         handlers=handlers or [logging.NullHandler()],
     )
-    # Verbose applies to our loggers only; PIL/Tk are far too chatty at DEBUG.
     logging.getLogger("macropad").setLevel(logging.DEBUG if verbose else logging.INFO)
 
 
@@ -298,7 +283,7 @@ log = logging.getLogger("macropad.tray")
 
 
 # ---------------------------------------------------------------------------
-# Keymap store
+# Keymap store + device writes
 # ---------------------------------------------------------------------------
 
 def _ensure_three_layers(cfg: dict) -> None:
@@ -317,7 +302,7 @@ def _ensure_three_layers(cfg: dict) -> None:
         bindings = layer.setdefault("bindings", {})
         if not isinstance(bindings, dict):
             raise mpad.MpadError(f"layer {idx} 'bindings' must be an object")
-        for control in tray_signals.CONTROL_ORDER:
+        for control in mpad.NAME_TO_SLOT:
             bindings.setdefault(control, "none")
 
 
@@ -330,16 +315,11 @@ class KeymapStore:
 
     def _normalize(self) -> list[dict]:
         layers = mpad.normalize_layers(self.cfg)
-        out = []
-        for layer in layers:
-            out.append({
-                "name": layer["name"],
-                "bindings": dict(layer["bindings"]),
-            })
-        # _ensure_three_layers already guarantees three entries; fill holes.
+        out = [{"name": layer["name"], "bindings": dict(layer["bindings"])} for layer in layers[:3]]
         while len(out) < 3:
-            out.append({"name": f"Layer {len(out) + 1}", "bindings": {}})
-        return out[:3]
+            idx = len(out) + 1
+            out.append({"name": DEFAULT_LAYER_NAMES.get(idx, f"Layer {idx}"), "bindings": {}})
+        return out
 
     def snapshot(self) -> list[dict]:
         return [dict(layer["bindings"]) for layer in self.normalized]
@@ -384,19 +364,52 @@ class KeymapStore:
     def reload(self) -> None:
         cfg = mpad.load_config(self.path)
         _ensure_three_layers(cfg)
-        normalized = self._normalize_from(cfg)
         self.cfg = cfg
-        self.normalized = normalized
+        self.normalized = self._normalize()
 
-    def _normalize_from(self, cfg: dict) -> list[dict]:
-        layers = mpad.normalize_layers(cfg)
-        out = []
-        for layer in layers[:3]:
-            out.append({"name": layer["name"], "bindings": dict(layer["bindings"])})
-        while len(out) < 3:
-            idx = len(out) + 1
-            out.append({"name": DEFAULT_LAYER_NAMES.get(idx, f"Layer {idx}"), "bindings": {}})
-        return out
+
+def write_binding_to_device(layer: int, control: str, binding: dict) -> None:
+    """Write one binding to the pad over USB and verify it by reading back."""
+    if control not in mpad.NAME_TO_SLOT:
+        raise mpad.MpadError(f"unknown control {control!r}")
+    slot = mpad.NAME_TO_SLOT[control]
+    try:
+        dev, keys, knobs = mpad._open_and_identify()
+    except mpad.MpadError as exc:
+        raise mpad.MpadError(
+            "Connect the pad with the USB data cable to change bindings "
+            "(the firmware has no config channel over Bluetooth).\n\n" + str(exc)
+        ) from exc
+    try:
+        dev.write_binding(slot, layer, binding)
+        time.sleep(0.12)
+        try:
+            raw = dev.read_layer(keys, knobs, layer)
+        except mpad.MpadError as exc:
+            raise mpad.MpadError(f"Binding was written, but read-back failed: {exc}") from exc
+        got = mpad.decode_record(raw[slot])
+        if binding.get("type") == "none":
+            if got is not None:
+                raise mpad.MpadError(f"Read-back mismatch for {control}: expected empty, got {got!r}")
+        elif got is None or not mpad.binding_matches(binding, got):
+            raise mpad.MpadError(
+                f"Read-back mismatch for {control}: wanted {mpad.binding_to_json(binding)!r}, "
+                f"got {mpad.binding_to_json(got) if got else None!r}"
+            )
+    finally:
+        dev.close()
+
+
+def write_full_keymap() -> str:
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "mpad.py"), "apply", str(KEYMAP_PATH)],
+        cwd=str(ROOT), capture_output=True, text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    if proc.returncode != 0:
+        raise mpad.MpadError(f"mpad.py apply failed (exit {proc.returncode}):\n{output[-1800:]}")
+    return output[-1800:]
 
 
 # ---------------------------------------------------------------------------
@@ -404,36 +417,34 @@ class KeymapStore:
 # ---------------------------------------------------------------------------
 
 def _make_icons() -> dict[int, Path]:
-    """Create color-coded multi-size .ico files for the three layers."""
     from PIL import Image, ImageDraw, ImageFont
 
     ICON_DIR.mkdir(exist_ok=True)
-    font_paths = [
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-    ]
     font = None
-    for fp in font_paths:
+    for fp, size in (
+        (r"C:\Windows\Fonts\segoeuib.ttf", 150),
+        (r"C:\Windows\Fonts\arialbd.ttf", 150),
+        (r"C:\Windows\Fonts\segoeui.ttf", 150),
+    ):
         if Path(fp).exists():
             try:
-                font = ImageFont.truetype(fp, 165)
+                font = ImageFont.truetype(fp, size)
                 break
             except OSError:
                 pass
-    result = {}
+    specs = {0: ("?", UNKNOWN_COLOR)}
     for layer, color in LAYER_COLORS.items():
+        specs[layer] = (str(layer), color)
+    result = {}
+    for layer, (text, color) in specs.items():
         size = 256
         img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         d.ellipse((10, 10, size - 10, size - 10), fill=color, outline=(255, 255, 255, 255), width=14)
-        text = str(layer)
         if font is not None:
             bbox = d.textbbox((0, 0), text, font=font)
             tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
             d.text(((size - tw) / 2 - bbox[0], (size - th) / 2 - bbox[1]), text, font=font, fill=(255, 255, 255, 255))
-        else:
-            d.text((110, 80), text, fill=(255, 255, 255, 255))
         path = ICON_DIR / f"layer{layer}.ico"
         img.save(path, format="ICO", sizes=[(16, 16), (20, 20), (24, 24), (32, 32), (48, 48), (64, 64)])
         result[layer] = path
@@ -441,11 +452,11 @@ def _make_icons() -> dict[int, Path]:
 
 
 # ---------------------------------------------------------------------------
-# Win32 tray + Raw Input + hotkey worker
+# Win32 tray + Raw Input worker
 # ---------------------------------------------------------------------------
 
 class WinTray(threading.Thread):
-    """Dedicated Win32 message-loop thread: tray icon, Raw Input, hotkey."""
+    """Dedicated Win32 message-loop thread: tray icon and Raw Input."""
 
     def __init__(self, app: "TrayApp"):
         super().__init__(name="macropad-tray-win32", daemon=True)
@@ -457,9 +468,9 @@ class WinTray(threading.Thread):
         self._added = False
         self._device_cache: dict[int, bool] = {}
         self._ready = threading.Event()
-        self._hwnd_lock = threading.Lock()
 
-    # -- lifecycle ---------------------------------------------------------
+    def wait_ready(self, timeout: float = 3.0) -> bool:
+        return self._ready.wait(timeout)
 
     def run(self) -> None:
         try:
@@ -472,7 +483,7 @@ class WinTray(threading.Thread):
         hinst = kernel32.GetModuleHandleW(None)
         self._icon_paths = _make_icons()
         for layer, path in self._icon_paths.items():
-            icon = user32.LoadImageW(None, str(path), 1, 0, 0, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+            icon = user32.LoadImageW(None, str(path), 1, 0, 0, 0x10)
             if icon:
                 self._icons[layer] = int(icon)
         self._wndproc_cb = WNDPROC(self._wndproc)
@@ -481,8 +492,7 @@ class WinTray(threading.Thread):
         cls.lpfnWndProc = self._wndproc_cb
         cls.hInstance = hinst
         cls.lpszClassName = "MacropadTrayHiddenWndV1"
-        atom = user32.RegisterClassExW(ctypes.byref(cls))
-        if not atom:
+        if not user32.RegisterClassExW(ctypes.byref(cls)):
             log.error("RegisterClassExW failed: %s", ctypes.get_last_error())
             return
         hwnd = user32.CreateWindowExW(
@@ -495,7 +505,6 @@ class WinTray(threading.Thread):
         self.hwnd = int(hwnd)
         self._create_tray()
         self._register_raw_input()
-        self._register_hotkey()
         self._ready.set()
         self._update_tray()
         self.app.post_ui(("worker_ready",))
@@ -505,9 +514,6 @@ class WinTray(threading.Thread):
             user32.DispatchMessageW(ctypes.byref(msg))
         self._remove_tray()
         log.info("tray worker loop ended")
-
-    def wait_ready(self, timeout: float = 3.0) -> bool:
-        return self._ready.wait(timeout)
 
     def notify_tray(self) -> None:
         hwnd = self.hwnd
@@ -519,13 +525,12 @@ class WinTray(threading.Thread):
         if hwnd:
             user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
 
-    # -- tray icon ---------------------------------------------------------
-
     def _tip_text(self) -> str:
         layer = self.app.layer
+        if layer is None:
+            return "Macropad · press any pad key to sync layer · click for cheat sheet"[:127]
         name = self.app.layer_name(layer)
-        text = f"Macropad · Layer {layer}: {name} — click: next layer, right-click: menu"
-        return text[:127]
+        return f"Macropad · Layer {layer}: {name} (last pad key) · click: cheat sheet"[:127]
 
     def _make_nid(self) -> NOTIFYICONDATAW:
         nid = NOTIFYICONDATAW()
@@ -538,7 +543,7 @@ class WinTray(threading.Thread):
         nid = self._make_nid()
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
         nid.uCallbackMessage = WM_TRAY
-        nid.hIcon = self._icons.get(self.app.layer) or self._icons.get(1)
+        nid.hIcon = self._icons.get(self.app.layer or 0, self._icons.get(0))
         nid.szTip = self._tip_text()
         if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
             log.error("Shell_NotifyIconW(NIM_ADD) failed: %s", ctypes.get_last_error())
@@ -547,21 +552,13 @@ class WinTray(threading.Thread):
         nid.uVersion = NOTIFYICON_VERSION_4
         if not shell32.Shell_NotifyIconW(NIM_SETVERSION, ctypes.byref(nid)):
             log.warning("Shell_NotifyIconW(NIM_SETVERSION 4) failed: %s", ctypes.get_last_error())
-        # New tray icons are often parked in the Windows 11 overflow ("^").
-        # Ask the shell to clear NIS_HIDDEN; shells that ignore this still
-        # allow the user to drag the icon onto the taskbar once.
-        state_nid = self._make_nid()
-        state_nid.uFlags = NIF_STATE
-        state_nid.dwState = 0
-        state_nid.dwStateMask = NIS_HIDDEN
-        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(state_nid))
 
     def _update_tray(self) -> None:
         if not self._added:
             return
         nid = self._make_nid()
         nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP
-        nid.hIcon = self._icons.get(self.app.layer) or self._icons.get(1)
+        nid.hIcon = self._icons.get(self.app.layer or 0, self._icons.get(0))
         nid.szTip = self._tip_text()
         if not shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)):
             log.warning("Shell_NotifyIconW(NIM_MODIFY) failed: %s", ctypes.get_last_error())
@@ -576,22 +573,17 @@ class WinTray(threading.Thread):
                 user32.DestroyIcon(icon)
         self._icons.clear()
 
-    # -- raw input / hotkey ------------------------------------------------
-
     def _register_raw_input(self) -> None:
-        rid = RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK, self.hwnd)
-        ok = user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE))
-        if not ok:
-            log.error("RegisterRawInputDevices failed: %s", ctypes.get_last_error())
-        else:
-            log.info("Raw Input keyboard listener registered")
-
-    def _register_hotkey(self) -> None:
-        ok = user32.RegisterHotKey(self.hwnd, HOTKEY_CYCLE_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE)
-        if not ok:
-            log.warning("RegisterHotKey Ctrl+Alt+Space failed: %s", ctypes.get_last_error())
-        else:
-            log.info("Global hotkey Ctrl+Alt+Space registered")
+        registrations = (
+            ("keyboard", RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK, self.hwnd)),
+            ("consumer", RAWINPUTDEVICE(0x0C, 0x01, RIDEV_INPUTSINK, self.hwnd)),
+        )
+        for label, rid in registrations:
+            ok = user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE))
+            if not ok:
+                log.warning("RegisterRawInputDevices(%s) failed: %s", label, ctypes.get_last_error())
+            else:
+                log.info("Raw Input %s listener registered", label)
 
     def _device_name(self, hdevice: int) -> str:
         size = wt.UINT(0)
@@ -622,17 +614,36 @@ class WinTray(threading.Thread):
         if not copied or copied == 0xFFFFFFFF:
             return
         header = ctypes.cast(buf, ctypes.POINTER(RAWINPUTHEADER)).contents
-        if header.dwType != RIM_TYPEKEYBOARD:
-            return
         if not self._is_pad_device(int(header.hDevice or 0)):
             return
-        kb = ctypes.cast(ctypes.byref(buf, ctypes.sizeof(RAWINPUTHEADER)),
-                         ctypes.POINTER(RAWKEYBOARD)).contents
-        # RI_KEY_BREAK (0x01) marks a key-up. Auto-repeat arrives as more downs.
-        down = (kb.Flags & 0x01) == 0
-        self.app.on_raw_vk(int(kb.VKey), down)
+        raw = buf.raw
+        if header.dwType == RIM_TYPEKEYBOARD:
+            kb = ctypes.cast(ctypes.byref(buf, header_size), ctypes.POINTER(RAWKEYBOARD)).contents
+            down = (kb.Flags & 0x01) == 0
+            self.app.on_raw_key_vk(int(kb.VKey), down)
+        elif header.dwType == RIM_TYPEHID:
+            self._handle_consumer_report(raw)
 
-    # -- message handler ---------------------------------------------------
+    def _handle_consumer_report(self, raw: bytes) -> None:
+        if len(raw) < 32:
+            return
+        size_hid = int.from_bytes(raw[24:28], "little")
+        count = int.from_bytes(raw[28:32], "little")
+        if not size_hid or not count:
+            return
+        base = 32
+        for i in range(count):
+            rep = raw[base + i * size_hid: base + (i + 1) * size_hid]
+            if len(rep) >= 3:
+                # Report ID + 16-bit consumer usage little-endian.
+                usage = rep[1] | (rep[2] << 8)
+            elif len(rep) == 2:
+                usage = rep[0] | (rep[1] << 8)
+            else:
+                continue
+            log.debug("consumer report %s -> usage 0x%04x", rep.hex(), usage)
+            if usage:
+                self.app.on_raw_consumer(usage)
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
         try:
@@ -645,15 +656,10 @@ class WinTray(threading.Thread):
             if msg == WM_UPDATE_TRAY:
                 self._update_tray()
                 return 0
-            if msg == WM_HOTKEY:
-                if int(wparam) == HOTKEY_CYCLE_ID:
-                    self.app.post_ui(("cycle",))
-                return 0
             if msg == WM_SHOW_SETTINGS:
                 self.app.post_ui(("open_settings",))
                 return 0
             if msg == WM_CLOSE:
-                user32.UnregisterHotKey(hwnd, HOTKEY_CYCLE_ID)
                 self._remove_tray()
                 user32.PostQuitMessage(0)
                 return 0
@@ -668,7 +674,7 @@ class WinTray(threading.Thread):
         event = int(lparam) & 0xFFFF
         log.debug("tray callback event %#x", event)
         if event in (WM_LBUTTONUP, NIN_SELECT, NIN_KEYSELECT):
-            self.app.post_ui(("cycle",))
+            self.app.post_ui(("show_cheat",))
         elif event in (WM_RBUTTONUP, WM_CONTEXTMENU):
             x, y = _cursor_pos()
             self.app.post_ui(("menu", x, y))
@@ -682,6 +688,10 @@ class WinTray(threading.Thread):
 # Cheat sheet popup (Tk main thread)
 # ---------------------------------------------------------------------------
 
+def _binding_for(mapping: dict, control: str) -> dict:
+    return mapping.get(mpad.NAME_TO_SLOT[control], {"type": "none"})
+
+
 class CheatSheet:
     def __init__(self, app: "TrayApp"):
         self.app = app
@@ -689,60 +699,85 @@ class CheatSheet:
         self._hide_job = None
         self._visible = False
 
-    def _build(self, layer: int) -> None:
-        app = self.app
-        color = LAYER_COLORS.get(layer, "#6b7280")
+    def _build_unknown(self, win: tk.Toplevel) -> None:
+        header = tk.Frame(win, bg=UNKNOWN_COLOR, padx=14, pady=8)
+        header.pack(fill="x")
+        tk.Label(header, text="Layer not synced yet", bg=UNKNOWN_COLOR, fg="white",
+                 font=("Segoe UI", 12, "bold")).pack(side="left")
+        body = tk.Frame(win, bg="#12161a", padx=18, pady=18)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text="Press any key or turn a knob on the pad.\n"
+                            "The tray will sync to the active hardware layer\n"
+                            "and remember it until you use the pad again.",
+                 bg="#12161a", fg="#e5eaef", font=("Segoe UI", 10), justify="left",
+                 wraplength=420).pack(anchor="w")
+        footer = tk.Frame(win, bg="#0f1316", padx=12, pady=6)
+        footer.pack(fill="x")
+        tk.Label(footer, text="The pad's own layer LEDs are the source of truth",
+                 bg="#0f1316", fg="#8b98a5", font=("Segoe UI", 8)).pack(side="left")
+
+    def _build(self, layer: Optional[int]) -> None:
         win = self.win
         assert win is not None
         for child in win.winfo_children():
             child.destroy()
         win.configure(bg="#12161a")
+        if layer is None:
+            self._build_unknown(win)
+            return
 
+        color = LAYER_COLORS.get(layer, UNKNOWN_COLOR)
         header = tk.Frame(win, bg=color, padx=14, pady=8)
         header.pack(fill="x")
-        tk.Label(header, text=f"Layer {layer} — {app.layer_name(layer)}", bg=color, fg="white",
+        tk.Label(header, text=f"Layer {layer} — {self.app.layer_name(layer)}", bg=color, fg="white",
                  font=("Segoe UI", 12, "bold")).pack(side="left")
-        tk.Label(header, text="click tray: next layer  ·  Ctrl+Alt+Space", bg=color, fg="white",
+        tk.Label(header, text="pad Layer button changes the mode", bg=color, fg="white",
                  font=("Segoe UI", 8)).pack(side="right")
 
         body = tk.Frame(win, bg="#12161a", padx=12, pady=10)
         body.pack(fill="both", expand=True)
+        mapping = self.app.mapping[layer - 1] if self.app.mapping else {}
+
+        knobs = tk.Frame(body, bg="#12161a")
+        knobs.pack(fill="x", pady=(0, 8))
+        for c, (prefix, title, is_big, size) in enumerate(tray_layers.KNOBS):
+            panel = tk.Frame(knobs, bg="#1e252c", padx=10 if not is_big else 16,
+                             pady=6 if not is_big else 10)
+            panel.grid(row=0, column=c, padx=3, sticky="nsew")
+            tk.Label(panel, text=title, bg="#1e252c", fg="#8f9ba8",
+                     font=("Segoe UI", 9 if not is_big else 11, "bold")).pack(anchor="w")
+            for action in tray_layers.KNOB_ACTIONS:
+                control = f"{prefix}_{action}"
+                label = tray_actions.pretty_binding(_binding_for(mapping, control))
+                glyph = tray_layers.KNOB_ACTION_GLYPH[action]
+                tk.Label(panel, text=f"{glyph} {label}", bg="#1e252c", fg="#f3f6f9",
+                         font=("Segoe UI", 8 if not is_big else 9), anchor="w",
+                         justify="left", wraplength=150).pack(fill="x")
+        for c in range(3):
+            knobs.columnconfigure(c, weight=1, uniform="knobcols")
 
         grid = tk.Frame(body, bg="#12161a")
-        grid.pack(anchor="w")
-        mapping = app.mapping[layer - 1]
-        for i in range(1, 13):
-            r, c = divmod(i - 1, 4)
-            cell = tk.Frame(grid, bg="#1e252c", padx=8, pady=5)
-            cell.grid(row=r, column=c, padx=3, pady=3, sticky="nsew")
-            binding = mapping.get(i, {"type": "none"})
-            tk.Label(cell, text=f"K{i}", bg="#1e252c", fg="#8b98a5",
-                     font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x")
-            tk.Label(cell, text=tray_actions.pretty_binding(binding), bg="#1e252c", fg="#f3f6f9",
-                     font=("Segoe UI", 9, "bold"), anchor="w", justify="left", wraplength=128).pack(fill="x")
-        for c in range(4):
+        grid.pack(anchor="center")
+        for r, row in enumerate(tray_layers.KEY_ROWS):
+            for c, control in enumerate(row):
+                number = r * 3 + c + 1
+                label = tray_actions.pretty_binding(_binding_for(mapping, control))
+                cell = tk.Frame(grid, bg="#1e252c", padx=9, pady=5)
+                cell.grid(row=r, column=c, padx=3, pady=3, sticky="nsew")
+                tk.Label(cell, text=f"Key {number}", bg="#1e252c", fg="#8b98a5",
+                         font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x")
+                tk.Label(cell, text=label, bg="#1e252c", fg="#f3f6f9",
+                         font=("Segoe UI", 9, "bold"), anchor="w", justify="left",
+                         wraplength=125).pack(fill="x")
+        for c in range(3):
             grid.columnconfigure(c, minsize=140, weight=1)
-
-        knob_frame = tk.Frame(body, bg="#12161a", pady=8)
-        knob_frame.pack(fill="x")
-        for k in range(1, 4):
-            row = tk.Frame(knob_frame, bg="#12161a")
-            row.pack(fill="x", pady=1)
-            tk.Label(row, text=f"Knob {k}{' (top)' if k == 1 else ''}", bg="#12161a", fg="#8b98a5",
-                     font=("Segoe UI", 8, "bold"), width=11, anchor="w").pack(side="left")
-            parts = []
-            for action, label in (("ccw", "↺"), ("press", "●"), ("cw", "↻")):
-                slot = mpad.NAME_TO_SLOT[f"knob{k}_{action}"]
-                parts.append(f"{label} {tray_actions.pretty_binding(mapping.get(slot))}")
-            tk.Label(row, text="    ".join(parts), bg="#12161a", fg="#e5eaef",
-                     font=("Segoe UI", 8), anchor="w").pack(side="left")
 
         footer = tk.Frame(win, bg="#0f1316", padx=12, pady=6)
         footer.pack(fill="x")
-        tk.Label(footer, text="Right-click tray: menu ·  Open Settings to reassign keys/macros",
+        tk.Label(footer, text="Right-click tray: menu · Settings reassigns keys (USB)",
                  bg="#0f1316", fg="#8b98a5", font=("Segoe UI", 8)).pack(side="left")
 
-    def show(self, layer: int, auto_hide_ms: int = 15000) -> None:
+    def show(self, layer: Optional[int], auto_hide_ms: int = 15000) -> None:
         if self.win is None:
             self.win = tk.Toplevel(self.app.root)
             self.win.withdraw()
@@ -807,12 +842,10 @@ MEDIA_CHOICES = [
 _MEDIA_NAME_BY_USAGE = {mpad.MEDIA_CODES[name]: name for _label, name in MEDIA_CHOICES}
 _MEDIA_LABEL_BY_NAME = {name: label for label, name in MEDIA_CHOICES}
 
-_MODIFIER_NAMES = ("ctrl", "shift", "alt", "win")
 _MOUSE_BUTTONS = ("left", "right", "middle", "back", "forward")
 
 
 def _tk_keysym_to_name(keysym: str) -> Optional[str]:
-    """Map a Tk keysym (US layout) to a name mpad.parse_step understands."""
     special = {
         "Return": "enter", "Escape": "esc", "Tab": "tab", "BackSpace": "backspace",
         "ISO_Left_Tab": "tab",
@@ -869,7 +902,6 @@ class BindingDialog:
         self.fields = ttk.Frame(frm)
         self.fields.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=8)
 
-        # Shortcut
         self.f_shortcut = ttk.Frame(self.fields)
         ttk.Label(self.f_shortcut, text="Shortcut").pack(anchor="w")
         row = ttk.Frame(self.f_shortcut); row.pack(fill="x", pady=2)
@@ -880,7 +912,6 @@ class BindingDialog:
         ttk.Label(self.f_shortcut, text="e.g. ctrl+c, win+shift+s, ctrl+shift+esc",
                   foreground="#666").pack(anchor="w")
 
-        # Macro
         self.f_macro = ttk.Frame(self.fields)
         ttk.Label(self.f_macro, text="Steps (comma-separated shortcuts)").pack(anchor="w")
         self.macro_var = tk.StringVar()
@@ -891,16 +922,14 @@ class BindingDialog:
         self.delay_var = tk.StringVar(value="0")
         ttk.Spinbox(row, from_=0, to=6000, increment=5, textvariable=self.delay_var, width=8).pack(side="left", padx=(6, 0))
 
-        # Media
         self.f_media = ttk.Frame(self.fields)
         ttk.Label(self.f_media, text="Media action").pack(anchor="w")
         self.media_var = tk.StringVar()
         self.media_box = ttk.Combobox(self.f_media, textvariable=self.media_var, state="readonly", width=38,
                                       values=[label for label, _name in MEDIA_CHOICES])
         self.media_box.pack(fill="x", pady=2)
-        ttk.Label(self.f_media, text="Brightness uses DDC/CI on external monitors.", foreground="#666").pack(anchor="w")
+        ttk.Label(self.f_media, text="Sent as the native HID consumer usage.", foreground="#666").pack(anchor="w")
 
-        # Mouse
         self.f_mouse = ttk.Frame(self.fields)
         row = ttk.Frame(self.f_mouse); row.pack(fill="x")
         ttk.Label(row, text="Action").pack(side="left")
@@ -926,13 +955,11 @@ class BindingDialog:
         self.mouse_mods_var = tk.StringVar()
         ttk.Entry(row3, textvariable=self.mouse_mods_var, width=14).pack(side="left", padx=(6, 0))
 
-        # Text
         self.f_text = ttk.Frame(self.fields)
         ttk.Label(self.f_text, text="Text to type (US layout, max 18 characters)").pack(anchor="w")
         self.text_var = tk.StringVar()
         ttk.Entry(self.f_text, textvariable=self.text_var, width=38).pack(fill="x", pady=2)
 
-        # None
         self.f_none = ttk.Frame(self.fields)
         ttk.Label(self.f_none, text="No action.").pack(anchor="w")
 
@@ -954,8 +981,6 @@ class BindingDialog:
         self.win.grab_set()
         self.win.wait_window(self.win)
 
-    # -- load / show fields -------------------------------------------------
-
     def _set_kind(self, kind: str) -> None:
         self.kind_var.set(kind)
 
@@ -969,10 +994,10 @@ class BindingDialog:
             delay = b.get("delay_ms", 0)
             if len(steps) == 1 and not delay:
                 self._set_kind("Shortcut")
-                self.shortcut_var.set(mpad.binding_to_json(b) if isinstance(mpad.binding_to_json(b), str) else "")
+                val = mpad.binding_to_json(b)
+                self.shortcut_var.set(val if isinstance(val, str) else "")
             else:
                 self._set_kind("Macro")
-                # Use the canonical tokenizer spelling, not the pretty label.
                 self.macro_var.set(", ".join(mpad.step_label(m, c) for m, c in steps))
                 self.delay_var.set(str(delay))
             return
@@ -996,13 +1021,11 @@ class BindingDialog:
             mods = [name for bit, name in ((1, "ctrl"), (2, "shift"), (4, "alt"), (8, "win")) if b.get("mods", 0) & bit]
             self.mouse_mods_var.set(",".join(mods))
             return
-        # Unknown/raw: show as None but don't overwrite until OK.
         self._set_kind("None")
 
     def _show_fields(self) -> None:
         for frame in (self.f_shortcut, self.f_macro, self.f_media, self.f_mouse, self.f_text, self.f_none):
             frame.pack_forget()
-        kind = self.kind_var.get()
         frame = {
             "Shortcut": self.f_shortcut,
             "Macro": self.f_macro,
@@ -1010,14 +1033,12 @@ class BindingDialog:
             "Mouse": self.f_mouse,
             "Text": self.f_text,
             "None": self.f_none,
-        }.get(kind)
+        }.get(self.kind_var.get())
         if frame is not None:
             frame.pack(fill="x")
         if not self._recording:
             self.record_btn.configure(text="Record…")
         self.error_var.set("")
-
-    # -- keyboard recording -------------------------------------------------
 
     def _toggle_record(self) -> None:
         if self.kind_var.get() != "Shortcut":
@@ -1060,17 +1081,14 @@ class BindingDialog:
                    "Super_L": "win", "Super_R": "rwin"}
         self._held_mods.discard(mod_map.get(event.keysym, ""))
 
-    # -- validation / ok ----------------------------------------------------
-
     def _build_binding(self) -> dict:
         kind = self.kind_var.get()
         if kind == "None":
             return mpad.normalize_binding(None)
         if kind == "Shortcut":
-            value = self.shortcut_var.get().strip()
             if self._recording:
                 raise ValueError("finish recording or press Esc to cancel recording")
-            return mpad.normalize_binding(value)
+            return mpad.normalize_binding(self.shortcut_var.get().strip())
         if kind == "Macro":
             raw = self.macro_var.get().strip()
             if not raw:
@@ -1085,11 +1103,7 @@ class BindingDialog:
             return mpad.normalize_binding({"type": "key", "keys": steps, "delay_ms": delay})
         if kind == "Media":
             label = self.media_var.get()
-            name = None
-            for _label, _name in MEDIA_CHOICES:
-                if _label == label:
-                    name = _name
-                    break
+            name = next((n for l, n in MEDIA_CHOICES if l == label), None)
             if name is None:
                 raise ValueError("choose a media action")
             return mpad.normalize_binding(f"media:{name}")
@@ -1153,11 +1167,11 @@ class BindingDialog:
 class SettingsWindow:
     def __init__(self, app: "TrayApp"):
         self.app = app
-        self.edit_layer = app.layer
+        self.edit_layer = app.layer if app.layer is not None else 1
         self.win = tk.Toplevel(app.root)
         self.win.title(f"{APP_NAME} — Settings")
-        self.win.geometry("1000x620")
-        self.win.minsize(900, 560)
+        self.win.geometry("900x560")
+        self.win.minsize(820, 500)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self._buttons: dict[str, tk.Button] = {}
         self._build()
@@ -1173,58 +1187,55 @@ class SettingsWindow:
                             command=self._on_layer_change).pack(side="left", padx=(4, 0))
         self.layer_name_var = tk.StringVar()
         ttk.Label(top, textvariable=self.layer_name_var, font=("Segoe UI", 10, "bold")).pack(side="left", padx=(10, 0))
-        self.use_now_btn = ttk.Button(top, text="Use this layer now", command=self._use_now)
-        self.use_now_btn.pack(side="left", padx=(12, 0))
         self.active_var = tk.StringVar()
         ttk.Label(top, textvariable=self.active_var, foreground="#555").pack(side="right")
 
         outer = ttk.Frame(self.win, padding=(10, 0))
         outer.pack(fill="both", expand=True)
 
-        keys_frame = ttk.LabelFrame(outer, text="Keys", padding=8)
-        keys_frame.pack(fill="x")
-        for i in range(1, 13):
-            r, c = divmod(i - 1, 4)
-            btn = tk.Button(keys_frame, text=f"K{i}", width=13, height=2, justify="left", anchor="w",
-                            wraplength=180, relief="raised", bg="#f3f6f9", activebackground="#e3ecf7",
-                            command=lambda i=i: self._edit(f"k{i}"))
-            btn.grid(row=r, column=c, padx=3, pady=3, sticky="nsew")
-            self._buttons[f"k{i}"] = btn
-        for c in range(4):
-            keys_frame.columnconfigure(c, weight=1)
+        board = tk.Frame(outer)
+        board.pack(fill="x", pady=(4, 8))
+        for c in range(3):
+            board.columnconfigure(c, weight=1, uniform="cols")
 
-        knobs_frame = ttk.LabelFrame(outer, text="Knobs", padding=8)
-        knobs_frame.pack(fill="x", pady=(8, 0))
-        ttk.Label(knobs_frame, text="Knob", width=12).grid(row=0, column=0, sticky="w")
-        for c, title in enumerate(("CCW", "Press", "CW"), start=1):
-            ttk.Label(knobs_frame, text=title).grid(row=0, column=c, sticky="w")
-        for k in range(1, 4):
-            ttk.Label(knobs_frame, text=f"Knob {k} ({'top' if k == 1 else 'middle' if k == 2 else 'bottom'})",
-                      width=16).grid(row=k, column=0, sticky="w")
-            for c, action in enumerate(("ccw", "press", "cw"), start=1):
-                control = f"knob{k}_{action}"
-                btn = tk.Button(knobs_frame, text=control, width=15, height=2, justify="left", anchor="w",
-                                wraplength=200, bg="#f3f6f9", activebackground="#e3ecf7",
+        # Knobs sit above the key field: Knob 1 (small) left, Knob 2 (small)
+        # middle, Knob 3 (big) right.
+        self._knob_panels = {}
+        for c, (prefix, label, is_big, size) in enumerate(tray_layers.KNOBS):
+            panel = tk.Frame(board, bg="#f3f6f9", highlightbackground=LAYER_COLORS[c + 1],
+                             highlightthickness=3 if is_big else 1,
+                             padx=10 if is_big else 6, pady=8 if is_big else 4)
+            panel.grid(row=0, column=c, padx=3, pady=3, sticky="nsew")
+            tk.Label(panel, text=f"{label} ({size})", bg="#f3f6f9", fg="#1c2430",
+                     font=("Segoe UI", 12 if is_big else 9, "bold")).pack(anchor="w")
+            for action in tray_layers.KNOB_ACTIONS:
+                control = f"{prefix}_{action}"
+                btn = tk.Button(panel, text=control, width=22 if is_big else 18, height=1,
+                                justify="left", anchor="w", bg="#ffffff", activebackground="#e3ecf7",
                                 command=lambda control=control: self._edit(control))
-                btn.grid(row=k, column=c, padx=3, pady=3, sticky="ew")
+                btn.pack(fill="x", pady=1)
                 self._buttons[control] = btn
-        for c in (1, 2, 3):
-            knobs_frame.columnconfigure(c, weight=1)
+
+        # Keys: 4 rows x 3 columns, reading order Key 1 (top-left) .. Key 12.
+        for r, row in enumerate(tray_layers.KEY_ROWS):
+            for c, control in enumerate(row):
+                btn = tk.Button(board, text=control, width=18, height=2, justify="left", anchor="w",
+                                wraplength=190, relief="raised", bg="#f3f6f9",
+                                activebackground="#e3ecf7",
+                                command=lambda control=control: self._edit(control))
+                btn.grid(row=1 + r, column=c, padx=3, pady=3, sticky="nsew")
+                self._buttons[control] = btn
 
         info = ttk.Frame(self.win, padding=10)
         info.pack(fill="x", side="bottom")
-        ttk.Label(info, text="Changes save to keymap.json and take effect immediately. "
-                             "The pad must be programmed with the phantom-signal layer map.",
-                  foreground="#555", wraplength=850).pack(side="left")
+        ttk.Label(info, text="Changes are written to the pad over USB and saved to keymap.json. "
+                             "Key/Macro/Media/Mouse bindings are read back and verified.",
+                  foreground="#555", wraplength=660).pack(side="left")
         ttk.Button(info, text="Close", command=self.close).pack(side="right")
         ttk.Button(info, text="Reload", command=self._reload).pack(side="right", padx=(0, 6))
 
     def _on_layer_change(self) -> None:
         self.edit_layer = int(self.layer_var.get())
-        self.refresh()
-
-    def _use_now(self) -> None:
-        self.app.set_layer(self.edit_layer)
         self.refresh()
 
     def _reload(self) -> None:
@@ -1243,30 +1254,46 @@ class SettingsWindow:
         self.edit_layer = int(self.layer_var.get())
         name = app.layer_name(self.edit_layer)
         self.layer_name_var.set(f"Layer {self.edit_layer} — {name}")
-        self.active_var.set(f"Active mode: Layer {app.layer} ({app.layer_name(app.layer)})")
+        if app.layer is None:
+            self.active_var.set("Active: press a pad key to sync")
+        else:
+            self.active_var.set(f"Active: Layer {app.layer} — {app.layer_name(app.layer)} (last pad key)")
+
         for control, btn in self._buttons.items():
             slot = self._slot(control)
             binding = app.get_binding(self.edit_layer, slot)
             label = tray_actions.pretty_binding(binding)
             if control.startswith("k") and control[1:].isdigit():
-                caption = f"K{control[1:]}"
+                number = tray_layers.display_key_number(control)
+                text = f"Key {number}\n{label}"
             else:
-                parts = control.split("_")
-                caption = f"Knob {parts[0][4:]} {parts[1].upper()}"
-            btn.configure(text=f"{caption}\n{label}")
+                prefix, _, action = control.rpartition("_")
+                knob_label = next((lbl for p, lbl, _big, _size in tray_layers.KNOBS if p == prefix), prefix)
+                glyph = tray_layers.KNOB_ACTION_GLYPH.get(action, "")
+                text = f"{glyph} {action.upper()} · {knob_label}\n{label}"
+            btn.configure(text=text)
         self.win.lift()
+
+    def _dialog_title(self, control: str) -> str:
+        name = self.app.layer_name(self.edit_layer)
+        if control.startswith("k") and control[1:].isdigit():
+            n = tray_layers.display_key_number(control)
+            desc = tray_layers.display_key_position(control)
+            return f"Key {n} ({desc}) — Layer {self.edit_layer} {name}"
+        prefix, _, action = control.rpartition("_")
+        knob_label = next((lbl for p, lbl, _big, _size in tray_layers.KNOBS if p == prefix), prefix)
+        return f"{knob_label} {action.upper()} — Layer {self.edit_layer} {name}"
 
     def _edit(self, control: str) -> None:
         slot = self._slot(control)
         current = self.app.get_binding(self.edit_layer, slot)
-        title = f"{control} — Layer {self.edit_layer} ({self.app.layer_name(self.edit_layer)})"
-        dlg = BindingDialog(self.win, title, current)
+        dlg = BindingDialog(self.win, self._dialog_title(control), current)
         if dlg.result is None:
             return
         try:
             self.app.set_binding(self.edit_layer, control, dlg.result)
         except Exception as exc:
-            messagebox.showerror(APP_NAME, f"Could not save {control}:\n{exc}", parent=self.win)
+            messagebox.showerror(APP_NAME, f"Could not change {control}:\n{exc}", parent=self.win)
             return
         self.refresh()
 
@@ -1283,48 +1310,23 @@ class TrayApp:
         self.store = store
         self._open_settings_on_ready = open_settings_on_ready
         self._lock = threading.Lock()
-        self.layer = self._load_state_layer()
+        self.layer: Optional[int] = None
         self.mapping = self.store.snapshot()
+        self.tracker = tray_layers.LayerTracker(self.store.normalized)
         self.ui_queue: "queue.Queue[tuple]" = queue.Queue()
-        self.action_queue: "queue.Queue[Optional[dict]]" = queue.Queue()
-        self.executor = tray_actions.ActionExecutor()
-        self.decoder = tray_signals.SignalDecoder()
         self.cheat: Optional[CheatSheet] = None
         self.settings: Optional[SettingsWindow] = None
         self.win_tray: Optional[WinTray] = None
         self._closing = False
-        self._menu_layer_var: Optional[tk.IntVar] = None
-        self._last_vk: Optional[int] = None
-        self._last_vk_time = 0.0
+        self._menu_startup_var: Optional[tk.BooleanVar] = None
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title(APP_NAME)
         self.root.report_callback_exception = self._tk_error
         self.cheat = CheatSheet(self)
-        self._start_action_worker()
         self.win_tray = WinTray(self)
         self.win_tray.start()
         self.root.after(40, self._pump)
-
-    # -- state -------------------------------------------------------------
-
-    def _load_state_layer(self) -> int:
-        try:
-            data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-            layer = int(data.get("layer", 1))
-            if layer in (1, 2, 3):
-                return layer
-        except Exception:
-            pass
-        return 1
-
-    def _save_state(self) -> None:
-        try:
-            tmp = STATE_PATH.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"layer": self.layer}), encoding="utf-8")
-            os.replace(tmp, STATE_PATH)
-        except OSError:
-            log.debug("could not save tray state", exc_info=True)
 
     def layer_name(self, index: int) -> str:
         return self.store.layer_name(index)
@@ -1333,82 +1335,54 @@ class TrayApp:
         return self.store.binding(layer, slot)
 
     def set_binding(self, layer: int, control: str, binding: dict) -> None:
+        # Validate before touching the device: KeymapStore would reject junk.
+        write_binding_to_device(layer, control, binding)
         self.store.set_binding(layer, control, binding)
         with self._lock:
             self.mapping = self.store.snapshot()
-        if self.win_tray is not None:
-            self.win_tray.notify_tray()
+            self.tracker = tray_layers.LayerTracker(self.store.normalized)
         if self.settings is not None and self.settings.win.winfo_exists():
-            # Keep the settings window's active label fresh.
             try:
                 self.settings.refresh()
             except tk.TclError:
                 pass
-        if self.cheat is not None and self.cheat._visible:
+        if self.cheat is not None and self.cheat._visible and self.layer is not None:
             self.cheat.show(self.layer, auto_hide_ms=6000)
 
     def reload_keymap(self) -> None:
         self.store.reload()
         with self._lock:
             self.mapping = self.store.snapshot()
+            self.tracker = tray_layers.LayerTracker(self.store.normalized)
         if self.settings is not None and self.settings.win.winfo_exists():
             self.settings.refresh()
         if self.cheat is not None and self.cheat._visible:
             self.cheat.show(self.layer, auto_hide_ms=6000)
 
-    def set_layer(self, layer: int) -> None:
-        layer = ((int(layer) - 1) % 3) + 1
+    # -- layer inference (Raw Input thread) --------------------------------
+
+    def _infer_layer(self, layer: Optional[int], source: str) -> None:
+        if layer is None:
+            return
         if layer == self.layer:
             return
         self.layer = layer
-        self._save_state()
+        log.info("pad %s -> layer %s (%s)", source, layer, self.layer_name(layer))
         if self.win_tray is not None:
             self.win_tray.notify_tray()
-        if self.cheat is not None and self.cheat._visible:
-            self.cheat.show(self.layer, auto_hide_ms=6000)
-        if self.settings is not None and self.settings.win.winfo_exists():
-            self.settings.refresh()
+        self.post_ui(("layer_changed", layer))
 
-    def cycle_layer(self) -> None:
-        self.set_layer(self.layer + 1)
+    def on_raw_key_vk(self, vk: int, down: bool) -> None:
+        tracker = self.tracker
+        layer = tracker.on_key(vk, down)
+        if layer is not None:
+            self._infer_layer(layer, f"vk=0x{vk:02x}")
 
-    # -- input dispatch ----------------------------------------------------
-
-    def on_raw_vk(self, vk: int, down: bool) -> None:
-        if down:
-            # If the pad is visible over both USB and Bluetooth the same HID
-            # report can arrive twice. Keep genuine auto-repeat (>= ~30 ms)
-            # while dropping same-frame duplicates.
-            now = time.monotonic()
-            if self._last_vk == vk and now - self._last_vk_time < 0.015:
-                return
-            self._last_vk = vk
-            self._last_vk_time = now
-        control = self.decoder.feed(vk, down)
-        if control is None:
-            return
-        slot = mpad.NAME_TO_SLOT[control]
-        with self._lock:
-            layer = self.layer
-            binding = self.mapping[layer - 1].get(slot)
-        if binding and binding.get("type") != "none":
-            self.action_queue.put(binding)
-            log.debug("pad %s (L%d) -> %s", control, layer, tray_actions.pretty_binding(binding))
-        else:
-            log.debug("pad %s (L%d) -> unbound", control, layer)
-
-    def _start_action_worker(self) -> None:
-        def run() -> None:
-            while True:
-                binding = self.action_queue.get()
-                if binding is None:
-                    return
-                try:
-                    plan = tray_actions.compile_binding(binding)
-                    self.executor.execute(plan)
-                except Exception:
-                    log.exception("failed to execute binding %r", binding)
-        threading.Thread(target=run, name="macropad-actions", daemon=True).start()
+    def on_raw_consumer(self, usage: int) -> None:
+        tracker = self.tracker
+        layer = tracker.on_consumer(usage)
+        if layer is not None:
+            self._infer_layer(layer, f"consumer=0x{usage:04x}")
 
     # -- UI plumbing -------------------------------------------------------
 
@@ -1430,16 +1404,30 @@ class TrayApp:
 
     def _handle_ui(self, event: tuple) -> None:
         kind = event[0]
-        if kind == "cycle":
-            self.cycle_layer()
-        elif kind == "menu":
-            self.show_menu(event[1], event[2])
+        if kind == "show_cheat":
+            self.cheat.show(self.layer, auto_hide_ms=8000)
         elif kind == "hover_show":
             self.cheat.show(self.layer)
         elif kind == "hover_hide":
             self.cheat.hide()
+        elif kind == "menu":
+            self.show_menu(event[1], event[2])
         elif kind == "open_settings":
             self.open_settings()
+        elif kind == "layer_changed":
+            if self.cheat is not None and self.cheat._visible:
+                self.cheat.show(self.layer, auto_hide_ms=6000)
+            if self.settings is not None and self.settings.win.winfo_exists():
+                try:
+                    self.settings.refresh()
+                except tk.TclError:
+                    pass
+        elif kind == "keymap_written":
+            try:
+                self.reload_keymap()
+            except Exception:
+                log.exception("reload after write failed")
+            self._notify_info(event[1] or "Keymap written to the pad.")
         elif kind == "quit":
             self.quit()
         elif kind == "worker_ready":
@@ -1461,6 +1449,10 @@ class TrayApp:
         parent = self.settings.win if self.settings is not None and self.settings.win.winfo_exists() else self.root
         messagebox.showerror(APP_NAME, text, parent=parent)
 
+    def _notify_info(self, text: str) -> None:
+        parent = self.settings.win if self.settings is not None and self.settings.win.winfo_exists() else self.root
+        messagebox.showinfo(APP_NAME, text, parent=parent)
+
     def open_settings(self) -> None:
         if self.settings is not None:
             try:
@@ -1477,20 +1469,15 @@ class TrayApp:
     def show_menu(self, x: int, y: int) -> None:
         self.cheat.hide()
         menu = tk.Menu(self.root, tearoff=0)
-        if self._menu_layer_var is None:
-            self._menu_layer_var = tk.IntVar(value=self.layer)
-        self._menu_layer_var.set(self.layer)
-        for i in (1, 2, 3):
-            menu.add_radiobutton(
-                label=f"Layer {i} — {self.layer_name(i)}",
-                variable=self._menu_layer_var, value=i,
-                command=lambda i=i: self.set_layer(i),
-            )
+        if self.layer is None:
+            menu.add_command(label="Active layer: press a pad key to sync", state="disabled")
+        else:
+            menu.add_command(label=f"Active layer: {self.layer} — {self.layer_name(self.layer)} (last pad key)",
+                             state="disabled")
         menu.add_separator()
-        menu.add_command(label="Next layer (Ctrl+Alt+Space)", command=self.cycle_layer)
         menu.add_command(label="Show cheat sheet", command=lambda: self.cheat.show(self.layer, auto_hide_ms=8000))
         menu.add_command(label="Open settings…", command=self.open_settings)
-        menu.add_command(label="Reprogram pad for modes (USB)…", command=self.flash_signals_async)
+        menu.add_command(label="Write keymap.json to pad (USB)…", command=self.write_keymap_async)
         menu.add_separator()
         startup_var = tk.BooleanVar(value=is_startup_enabled())
         self._menu_startup_var = startup_var
@@ -1509,25 +1496,14 @@ class TrayApp:
         except Exception as exc:
             self._notify_error(f"Could not update the Windows startup shortcut:\n{exc}")
 
-    # -- flash signals -----------------------------------------------------
-
-    def flash_signals_async(self) -> None:
+    def write_keymap_async(self) -> None:
         def worker() -> None:
             try:
-                write_signal_keymap_file()
-                cmd = [sys.executable, str(ROOT / "mpad.py"), "apply", str(SIGNAL_KEYMAP_PATH)]
-                proc = subprocess.run(
-                    cmd, cwd=str(ROOT), capture_output=True, text=True,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                output = (proc.stdout or "") + (proc.stderr or "")
-                if proc.returncode == 0:
-                    self.post_ui(("info", "Pad programmed", output.strip()[-1200:] or "Signal layer map written."))
-                else:
-                    self.post_ui(("error", f"Pad programming failed (exit {proc.returncode}):\n{output.strip()[-1500:]}"))
+                output = write_full_keymap()
+                self.post_ui(("keymap_written", output))
             except Exception as exc:
-                self.post_ui(("error", f"Pad programming failed:\n{exc}"))
-        threading.Thread(target=worker, name="macropad-flash", daemon=True).start()
+                self.post_ui(("error", str(exc)))
+        threading.Thread(target=worker, name="macropad-write-keymap", daemon=True).start()
 
     # -- shutdown ----------------------------------------------------------
 
@@ -1544,7 +1520,6 @@ class TrayApp:
                 self.settings.close()
         except Exception:
             pass
-        self.action_queue.put(None)
         if self.win_tray is not None:
             self.win_tray.request_close()
         self.root.after(120, self.root.destroy)
@@ -1554,7 +1529,7 @@ class TrayApp:
 
 
 # ---------------------------------------------------------------------------
-# Startup shortcut + signal keymap writers
+# Startup shortcut helpers
 # ---------------------------------------------------------------------------
 
 def _ps_quote(value: str) -> str:
@@ -1597,21 +1572,6 @@ def set_startup(enable: bool) -> None:
         raise RuntimeError((proc.stderr or proc.stdout or "PowerShell failed").strip())
 
 
-def write_signal_keymap_file() -> Path:
-    cfg = tray_signals.build_signal_keymap()
-    tmp = SIGNAL_KEYMAP_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, SIGNAL_KEYMAP_PATH)
-    return SIGNAL_KEYMAP_PATH
-
-
-def flash_signals_cli() -> int:
-    write_signal_keymap_file()
-    print(f"Wrote {SIGNAL_KEYMAP_PATH.name}; applying to pad...", flush=True)
-    proc = subprocess.run([sys.executable, str(ROOT / "mpad.py"), "apply", str(SIGNAL_KEYMAP_PATH)], cwd=str(ROOT))
-    return proc.returncode
-
-
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -1620,7 +1580,7 @@ def _acquire_single_instance():
     handle = kernel32.CreateMutexW(None, False, APP_MUTEX)
     if not handle:
         return None
-    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    if ctypes.get_last_error() == 183:
         return None
     return handle
 
@@ -1633,10 +1593,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         if hwnd:
             user32.PostMessageW(hwnd, WM_SHOW_SETTINGS, 0, 0)
             return 0
-    if "--flash-signals" in argv:
-        write_signal_keymap_file()
-        proc = subprocess.run([sys.executable, str(ROOT / "mpad.py"), "apply", str(SIGNAL_KEYMAP_PATH)], cwd=str(ROOT))
-        return proc.returncode
     setup_logging(verbose="--debug" in argv)
     mutex = _acquire_single_instance()
     if mutex is None:
@@ -1649,7 +1605,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         _message_box(f"Could not load keymap.json:\n{exc}", flags=0x10)
         return 1
     app = TrayApp(store, open_settings_on_ready=open_settings_on_ready)
-    log.info("started; layer %s", app.layer)
+    log.info("started; layout rotated, layer unknown until first pad input")
     try:
         app.run()
     finally:

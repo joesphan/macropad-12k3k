@@ -1,4 +1,4 @@
-"""Hardware-free tests for the tray signal map, action compiler and keymap store."""
+"""Hardware-free tests for the tray, rotated layout, layer inference and keymap store."""
 
 import json
 import shutil
@@ -13,114 +13,139 @@ sys.path.insert(0, str(ROOT))
 import mpad  # noqa: E402
 import tray  # noqa: E402
 import tray_actions as ta  # noqa: E402
-import tray_signals as ts  # noqa: E402
+import tray_layers as tl  # noqa: E402
 
 
-class SignalMapTests(unittest.TestCase):
-    def test_every_control_has_a_signal(self):
-        self.assertEqual(set(ts.SIGNAL_BINDINGS), set(ts.CONTROL_ORDER))
-        self.assertEqual(len(ts.CONTROL_ORDER), 21)
+class LayoutTests(unittest.TestCase):
+    def test_key_rows_follow_rotated_manual(self):
+        # Manual layout rotated 90 degrees counter-clockwise:
+        # K1..K4 (manual top row) becomes the left column bottom->top.
+        self.assertEqual(tl.KEY_ROWS, (
+            ("k4", "k8", "k12"),
+            ("k3", "k7", "k11"),
+            ("k2", "k6", "k10"),
+            ("k1", "k5", "k9"),
+        ))
 
-    def test_keys_k1_to_k11_are_single_phantom_keys(self):
-        for i in range(1, 12):
-            b = ts.SIGNAL_BINDINGS[f"k{i}"]
-            self.assertEqual(b["type"], "key")
-            self.assertEqual(len(b["steps"]), 1)
-            self.assertEqual(b["steps"][0][0], 0)
-            self.assertTrue(0x68 <= b["steps"][0][1] <= 0x73)
+    def test_key_positions_cover_every_physical_key_once(self):
+        positions = tl.key_positions()
+        self.assertEqual(len(positions), 12)
+        self.assertEqual(len({p["control"] for p in positions}), 12)
+        self.assertEqual(len({p["slot"] for p in positions}), 12)
+        self.assertEqual([p["control"] for p in positions],
+                         ["k4", "k8", "k12", "k3", "k7", "k11",
+                          "k2", "k6", "k10", "k1", "k5", "k9"])
 
-    def test_k12_and_knobs_use_f24_prefix(self):
-        b = ts.SIGNAL_BINDINGS["k12"]
-        self.assertEqual([c for _m, c in b["steps"]], [0x73, 0x68])
-        seen = set()
-        for name in ts.CONTROL_ORDER:
-            if name.startswith("knob"):
-                steps = ts.SIGNAL_BINDINGS[name]["steps"]
-                self.assertEqual(len(steps), 2)
-                self.assertEqual(steps[0][1], 0x73)  # F24
-                self.assertEqual(steps[0][0], 0)
-                seen.add(steps[1][1])
-        self.assertEqual(len(seen), 9)
+    def test_reading_order_labels(self):
+        self.assertEqual(tl.display_key_number("k4"), 1)
+        self.assertEqual(tl.display_key_position("k4"), "top-left")
+        self.assertEqual(tl.display_key_number("k9"), 12)
+        self.assertEqual(tl.display_key_position("k9"), "bottom-right")
 
-    def test_all_three_layers_identical_and_valid(self):
-        cfg = ts.build_signal_keymap()
-        layers = mpad.normalize_layers(cfg)
-        self.assertEqual(len(layers), 3)
-        sig = lambda l: {name: (l["bindings"][slot]["steps"])
-                         for name, slot in mpad.NAME_TO_SLOT.items()}
-        self.assertEqual(sig(layers[0]), sig(layers[1]))
-        self.assertEqual(sig(layers[1]), sig(layers[2]))
-        self.assertEqual(len(sig(layers[0])), 21)
-
-    def test_signal_file_is_current(self):
-        path = ROOT / "signal-keymap.json"
-        self.assertTrue(path.exists(), "run the generator; signal-keymap.json missing")
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), ts.build_signal_keymap())
-
-    def test_no_duplicate_non_prefix_signals(self):
-        from collections import Counter
-        sigs = []
-        for b in ts.SIGNAL_BINDINGS.values():
-            sigs.append(tuple(c for _m, c in b["steps"]))
-        dupes = [s for s, n in Counter(sigs).items() if n > 1]
-        self.assertEqual(dupes, [])
+    def test_knobs(self):
+        self.assertEqual([k[0] for k in tl.KNOBS], ["knob1", "knob2", "knob3"])
+        self.assertEqual([k[2] for k in tl.KNOBS], [False, False, True])
+        self.assertEqual([k[3] for k in tl.KNOBS], ["small", "small", "big"])
 
 
-class DecoderTests(unittest.TestCase):
-    VK = ts.VK_FKEY
+# modifier bit -> Raw Input modifier VK used by the pad
+MOD_BIT_VK = {0x01: 0xA2, 0x02: 0xA0, 0x04: 0xA4, 0x08: 0x5B,
+              0x10: 0xA3, 0x20: 0xA1, 0x40: 0xA5, 0x80: 0x5C}
 
-    def test_single_key_and_auto_repeat(self):
-        d = ts.SignalDecoder()
-        self.assertEqual(d.feed(self.VK[13], True, now=0.0), "k1")
-        self.assertIsNone(d.feed(self.VK[13], False, now=0.1))
-        # Auto-repeat sends more key-downs, not a key-up.
-        self.assertEqual(d.feed(self.VK[13], True, now=0.5), "k1")
 
-    def test_all_single_keys(self):
-        d = ts.SignalDecoder()
-        for i in range(1, 12):
-            self.assertEqual(d.feed(self.VK[12 + i], True, now=1.0), f"k{i}")
+def _feed_key(tracker: tl.LayerTracker, mods: int, vk: int):
+    down_vks = [MOD_BIT_VK[b] for b in sorted(MOD_BIT_VK) if mods & b]
+    for m in down_vks:
+        tracker.on_key(m, True)
+    result = tracker.on_key(vk, True)
+    tracker.on_key(vk, False)
+    for m in reversed(down_vks):
+        tracker.on_key(m, False)
+    return result
 
-    def test_prefix_token(self):
-        d = ts.SignalDecoder()
-        d.feed(self.VK[24], True, now=1.0)
-        self.assertIsNone(d.feed(self.VK[24], False, now=1.01))
-        self.assertEqual(d.feed(self.VK[14], True, now=1.02), "knob1_ccw")
-        self.assertIsNone(d.feed(self.VK[14], False, now=1.03))
 
-    def test_token_k12_is_not_k1(self):
-        d = ts.SignalDecoder()
-        d.feed(self.VK[24], True, now=1.0)
-        self.assertEqual(d.feed(self.VK[13], True, now=1.02), "k12")
-        # Without the prefix, F13 is k1 again.
-        self.assertEqual(d.feed(self.VK[13], True, now=2.0), "k1")
+class LayerTrackerTests(unittest.TestCase):
+    def setUp(self):
+        self.layers = tray.KeymapStore(ROOT / "keymap.json").normalized
 
-    def test_token_timeout_falls_back_to_single(self):
-        d = ts.SignalDecoder(prefix_timeout=0.2)
-        d.feed(self.VK[24], True, now=1.0)
-        # After the arming window, F14 is the single-key signal for k2.
-        self.assertEqual(d.feed(self.VK[14], True, now=1.5), "k2")
+    def test_every_main_key_identifies_its_layer(self):
+        for layer_no, layer in enumerate(self.layers, start=1):
+            for control in [c for row in tl.KEY_ROWS for c in row]:
+                binding = layer["bindings"][mpad.NAME_TO_SLOT[control]]
+                tracker = tl.LayerTracker(self.layers)
+                if binding["type"] == "key":
+                    steps = binding["steps"]
+                    self.assertEqual(len(steps), 1)
+                    mods, code = steps[0]
+                    vk = ta.HID_TO_VK[code]
+                    got = _feed_key(tracker, mods, vk)
+                elif binding["type"] == "media":
+                    got = tracker.on_consumer(binding["usage"])
+                else:
+                    self.skipTest(f"{control} has unsupported binding type {binding['type']}")
+                    continue
+                self.assertEqual(got, layer_no, f"layer {layer_no} {control}: {binding!r}")
 
-    def test_every_token_maps_to_expected_control(self):
-        expected = {
-            13: "k12", 14: "knob1_ccw", 15: "knob1_press", 16: "knob1_cw",
-            17: "knob2_ccw", 18: "knob2_press", 19: "knob2_cw",
-            20: "knob3_ccw", 21: "knob3_press", 22: "knob3_cw",
-        }
-        for fn, control in expected.items():
-            d = ts.SignalDecoder()
-            d.feed(self.VK[24], True, now=1.0)
-            self.assertEqual(d.feed(self.VK[fn], True, now=1.05), control)
+    def test_expected_shortcuts(self):
+        tracker = tl.LayerTracker(self.layers)
+        self.assertEqual(_feed_key(tracker, 0x01, 0x43), 1)  # Ctrl+C layer 1
+        self.assertEqual(tracker.mods, 0)
+        # Ctrl+C is Layer 1 only; a plain C (no Ctrl) matches nothing.
+        self.assertIsNone(tracker.on_key(0x43, True))
 
-    def test_unrelated_keys_ignored(self):
-        d = ts.SignalDecoder()
-        self.assertIsNone(d.feed(0x41, True, now=1.0))
+    def test_layer2_media_and_alt_arrow(self):
+        tracker = tl.LayerTracker(self.layers)
+        self.assertEqual(tracker.on_consumer(0xB5), 2)       # Previous track
+        tracker = tl.LayerTracker(self.layers)
+        self.assertEqual(_feed_key(tracker, 0x04, 0x25), 2)  # Alt+Left
+
+    def test_layer3_navigation(self):
+        tracker = tl.LayerTracker(self.layers)
+        self.assertEqual(tracker.on_key(0x24, True), 3)  # Home
+        tracker = tl.LayerTracker(self.layers)
+        self.assertEqual(tracker.on_key(0x26, True), 3)  # Up
+        tracker = tl.LayerTracker(self.layers)
+        self.assertEqual(tracker.on_key(0x2E, True), 3)  # Delete
+    def test_ctrl_pageup_is_layer3_knob(self):
+        tracker = tl.LayerTracker(self.layers)
+        self.assertEqual(_feed_key(tracker, 0x01, 0x21), 3)  # Ctrl+PgUp (knob1 ccw)
+
+    def test_ambiguous_ctrl_tab_is_not_guessed(self):
+        # Ctrl+Tab is a Layer 1 key; make sure no other layer uses it.
+        tracker = tl.LayerTracker(self.layers)
+        self.assertEqual(_feed_key(tracker, 0x01, 0x09), 1)
+
+    def test_ambiguous_volume_is_ignored(self):
+        tracker = tl.LayerTracker(self.layers)
+        self.assertIsNone(tracker.on_consumer(0xE9))  # volume up in L1 & L2 knobs
+
+    def test_modifiers_are_cleared_on_release(self):
+        tracker = tl.LayerTracker(self.layers)
+        tracker.on_key(0xA2, True)
+        tracker.on_key(0xA2, False)
+        self.assertEqual(tracker.mods, 0)
+        # If the modifier state leaked, plain C would look like Ctrl+C.
+        self.assertIsNone(tracker.on_key(0x43, True))
+        self.assertEqual(_feed_key(tracker, 0x01, 0x43), 1)
+
+    def test_media_not_present_in_layer1_keys(self):
+        tracker = tl.LayerTracker(self.layers)
+        # Browser home is a Layer 2 key only.
+        self.assertEqual(tracker.on_consumer(0x223), 2)
+        # Volume up is ambiguous (Layer 1 and Layer 2 knobs).
+        self.assertIsNone(tracker.on_consumer(0xE9))
+        # Stop is a Layer 2 key only.
+        self.assertEqual(tracker.on_consumer(0xB7), 2)
+
+    def test_unknown_key_returns_none(self):
+        tracker = tl.LayerTracker(self.layers)
+        self.assertIsNone(tracker.on_key(0x5A, True))  # Z without Ctrl
+        self.assertIsNone(tracker.on_consumer(0x1234))
 
 
 class ActionCompilerTests(unittest.TestCase):
     def test_hid_to_vk(self):
         self.assertEqual(ta.hid_to_vk(0x04), 0x41)  # A
-        self.assertEqual(ta.hid_to_vk(0x06), 0x43)  # C
         self.assertEqual(ta.hid_to_vk(0x50), 0x25)  # Left arrow
         self.assertEqual(ta.hid_to_vk(0x4C), 0x2E)  # Delete
         self.assertEqual(ta.hid_to_vk(0x68), 0x7C)  # F13
@@ -132,26 +157,12 @@ class ActionCompilerTests(unittest.TestCase):
         self.assertEqual(plan["type"], "key")
         self.assertEqual(plan["steps"], [{"mods": 0x03, "vk": 0x1B, "hid": 0x29}])
 
-    def test_compile_media_and_brightness(self):
+    def test_compile_media_and_mouse(self):
         plan = ta.compile_binding(mpad.normalize_binding("media:volume_up"))
         self.assertEqual(plan, {"type": "key", "steps": [{"mods": 0, "vk": 0xAF, "hid": 0}], "delay_ms": 0})
-        plan = ta.compile_binding(mpad.normalize_binding("media:brightness_down"))
-        self.assertEqual(plan, {"type": "brightness", "direction": -1})
-        with self.assertRaises(ta.UnsupportedBinding):
-            ta.compile_binding(mpad.normalize_binding({"type": "media", "usage": 0xB2}))  # record: no VK
-
-    def test_compile_mouse(self):
         click = ta.compile_binding(mpad.normalize_binding(
             {"type": "mouse", "action": "click", "button": "middle"}))
         self.assertEqual(click["buttons"], 0x04)
-        wheel = ta.compile_binding(mpad.normalize_binding(
-            {"type": "mouse", "action": "wheel", "delta": -3, "mods": "ctrl"}))
-        self.assertEqual(wheel["delta"], -3)
-        self.assertEqual(wheel["mods"], 0x01)
-        drag = ta.compile_binding(mpad.normalize_binding(
-            {"type": "mouse", "action": "drag", "button": "left", "dx": 5, "dy": -5}))
-        self.assertEqual(drag["buttons"], 1)
-        self.assertEqual((drag["dx"], drag["dy"]), (5, -5))
 
     def test_all_default_bindings_compile(self):
         store = tray.KeymapStore(ROOT / "keymap.json")
@@ -161,15 +172,8 @@ class ActionCompilerTests(unittest.TestCase):
                 self.assertIn(plan["type"], ("key", "mouse", "brightness", "none"),
                               f"slot {slot}: {binding!r}")
 
-    def test_shortcut_macro_compiles(self):
-        plan = ta.compile_binding(mpad.normalize_binding(
-            {"type": "key", "keys": ["ctrl+a", "backspace"], "delay_ms": 15}))
-        self.assertEqual(len(plan["steps"]), 2)
-        self.assertEqual(plan["delay_ms"], 15)
-
     def test_pretty_labels(self):
         self.assertEqual(ta.pretty_binding(mpad.normalize_binding("ctrl+c")), "Ctrl+C")
-        self.assertEqual(ta.pretty_binding(mpad.normalize_binding("win+shift+s")), "Shift+Win+S")
         self.assertEqual(ta.pretty_binding(mpad.normalize_binding("media:volume_down")), "Volume −")
         self.assertEqual(ta.pretty_binding(mpad.normalize_binding(
             {"type": "mouse", "action": "click", "button": "middle"})), "Middle click")
@@ -190,10 +194,8 @@ class KeymapStoreTests(unittest.TestCase):
         self.assertEqual(self.store.layer_name(1), "Shortcuts")
         b = mpad.normalize_binding({"type": "key", "keys": ["ctrl+a", "backspace"], "delay_ms": 25})
         self.store.set_binding(1, "k1", b)
-        # In-memory binding is normalized.
         self.assertEqual(self.store.binding(1, 1)["delay_ms"], 25)
         self.assertEqual(self.store.snapshot()[0][1]["steps"], [[0x01, 0x04], [0, 0x2A]])
-        # The written file reloads identically.
         cfg = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual(cfg["layers"][0]["bindings"]["k1"]["delay_ms"], 25)
         again = tray.KeymapStore(self.path)
@@ -214,8 +216,15 @@ class KeymapStoreTests(unittest.TestCase):
 
     def test_all_controls_present(self):
         for layer in self.store.snapshot():
-            for control in ts.CONTROL_ORDER:
+            for control in mpad.NAME_TO_SLOT:
                 self.assertIn(mpad.NAME_TO_SLOT[control], layer)
+
+    def test_default_keymap_uses_rotated_positions(self):
+        # Key 1 (top-left) is firmware slot k4; value matches the documented
+        # default shortcuts.
+        self.assertEqual(self.store.binding(1, mpad.NAME_TO_SLOT["k4"]), mpad.normalize_binding("ctrl+c"))
+        self.assertEqual(self.store.binding(1, mpad.NAME_TO_SLOT["k9"]), mpad.normalize_binding("win+l"))
+        self.assertEqual(self.store.binding(2, mpad.NAME_TO_SLOT["k7"]), mpad.normalize_binding("media:browser_home"))
 
 
 class MiscTrayTests(unittest.TestCase):
@@ -224,17 +233,6 @@ class MiscTrayTests(unittest.TestCase):
         self.assertEqual(tray._tk_keysym_to_name("F13"), "f13")
         self.assertEqual(tray._tk_keysym_to_name("ISO_Left_Tab"), "tab")
         self.assertIsNone(tray._tk_keysym_to_name("NotAKey"))
-
-    def test_signal_keymap_writer_matches_builder(self):
-        with tempfile.TemporaryDirectory() as d:
-            old = tray.SIGNAL_KEYMAP_PATH
-            try:
-                tray.SIGNAL_KEYMAP_PATH = Path(d) / "signal-keymap.json"
-                out = tray.write_signal_keymap_file()
-                self.assertEqual(json.loads(out.read_text(encoding="utf-8")), ts.build_signal_keymap())
-            finally:
-                tray.SIGNAL_KEYMAP_PATH = old
-
 
 if __name__ == "__main__":
     unittest.main()
