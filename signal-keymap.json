@@ -1,0 +1,274 @@
+{
+  "layers": [
+    {
+      "name": "Signals 1",
+      "led": {
+        "mode": "steady",
+        "color": "blue"
+      },
+      "bindings": {
+        "k1": "f13",
+        "k2": "f14",
+        "k3": "f15",
+        "k4": "f16",
+        "k5": "f17",
+        "k6": "f18",
+        "k7": "f19",
+        "k8": "f20",
+        "k9": "f21",
+        "k10": "f22",
+        "k11": "f23",
+        "k12": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f13"
+          ]
+        },
+        "knob1_ccw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f14"
+          ]
+        },
+        "knob1_press": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f15"
+          ]
+        },
+        "knob1_cw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f16"
+          ]
+        },
+        "knob2_ccw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f17"
+          ]
+        },
+        "knob2_press": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f18"
+          ]
+        },
+        "knob2_cw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f19"
+          ]
+        },
+        "knob3_ccw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f20"
+          ]
+        },
+        "knob3_press": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f21"
+          ]
+        },
+        "knob3_cw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f22"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Signals 2",
+      "led": {
+        "mode": "steady",
+        "color": "blue"
+      },
+      "bindings": {
+        "k1": "f13",
+        "k2": "f14",
+        "k3": "f15",
+        "k4": "f16",
+        "k5": "f17",
+        "k6": "f18",
+        "k7": "f19",
+        "k8": "f20",
+        "k9": "f21",
+        "k10": "f22",
+        "k11": "f23",
+        "k12": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f13"
+          ]
+        },
+        "knob1_ccw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f14"
+          ]
+        },
+        "knob1_press": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f15"
+          ]
+        },
+        "knob1_cw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f16"
+          ]
+        },
+        "knob2_ccw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f17"
+          ]
+        },
+        "knob2_press": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f18"
+          ]
+        },
+        "knob2_cw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f19"
+          ]
+        },
+        "knob3_ccw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f20"
+          ]
+        },
+        "knob3_press": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f21"
+          ]
+        },
+        "knob3_cw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f22"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Signals 3",
+      "led": {
+        "mode": "steady",
+        "color": "blue"
+      },
+      "bindings": {
+        "k1": "f13",
+        "k2": "f14",
+        "k3": "f15",
+        "k4": "f16",
+        "k5": "f17",
+        "k6": "f18",
+        "k7": "f19",
+        "k8": "f20",
+        "k9": "f21",
+        "k10": "f22",
+        "k11": "f23",
+        "k12": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f13"
+          ]
+        },
+        "knob1_ccw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f14"
+          ]
+        },
+        "knob1_press": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f15"
+          ]
+        },
+        "knob1_cw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f16"
+          ]
+        },
+        "knob2_ccw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f17"
+          ]
+        },
+        "knob2_press": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f18"
+          ]
+        },
+        "knob2_cw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f19"
+          ]
+        },
+        "knob3_ccw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f20"
+          ]
+        },
+        "knob3_press": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f21"
+          ]
+        },
+        "knob3_cw": {
+          "type": "key",
+          "keys": [
+            "f24",
+            "f22"
+          ]
+        }
+      }
+    }
+  ]
+}

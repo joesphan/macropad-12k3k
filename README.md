@@ -1,8 +1,13 @@
 # macropad-12k3k
+ 
+Configuration tool, Windows tray agent and key/macro editor for the **12-key /
+3-knob MINI_KEYBOARD macropad** (the "Programming Macro Custom 3 Knob Keyboard"
+sold on AliExpress as *Wired BT / USB Wired*).
 
-Configuration tool and notes for the **12-key / 3-knob MINI_KEYBOARD macropad**
-(the "Programming Macro Custom 3 Knob Keyboard" sold on AliExpress as
-*Wired BT / USB Wired*).
+The tray agent shows the current mode, shows a cheat sheet on hover, and edits
+the keymap live. Because the pad firmware cannot report its active hardware
+layer over USB, the agent owns the three modes itself; see
+[Tray app and software modes](#tray-app-and-software-modes).
 
 Tested on hardware: USB `1189:8840`, serial `CD70134330383836`, on Windows 11,
 2026-12-28.
@@ -22,7 +27,7 @@ k9  k10 k11 k12    knob3
 | Typing interface | interface 1, keyboard + mouse + consumer-control HID |
 | Bluetooth HID | `05ac:022c`, manufacturer `CXKJ`, product `MINI_KEYBOARD` |
 | Geometry | 12 keys, 3 clickable rotary knobs = 21 controls per layer |
-| Layers | 3, switched **only** by the physical Layer button |
+| Layers | 3; in tray mode owned by the tray agent, in native mode switched only by the physical Layer button |
 | Backlight | RGB, firmware modes only (see [LED settings](#led-settings)) |
 
 The pad can type over Bluetooth, but **all configuration is done over the
@@ -35,13 +40,17 @@ cable. C-to-C cables may not enumerate this hardware at all.
 | Control | Function |
 |---|---|
 | **Slide switch** | Wireless on/off. ON enables Bluetooth; OFF saves battery when not using wireless. It does not disable USB. |
-| **Push button** | **Layer button** — press to cycle layer 1 → 2 → 3. Not power and not pairing. |
-| **Layer indicator LEDs** | Top to bottom = layer 1, layer 2, layer 3. |
+| **Push button** | **Layer button** — on the native hardware keymap it cycles layer 1 → 2 → 3. In tray mode all three hardware layers are flashed identically, so it no longer changes modes (use the tray icon or `Ctrl+Alt+Space`). Not power and not pairing. |
+| **Layer indicator LEDs** | Top to bottom = layer 1, layer 2, layer 3. They still follow the hardware Layer button in tray mode, but are unrelated to the software mode. |
 | **Charging LED** | Red while charging, green when full. |
 
 Pairing: slide the wireless switch to ON, then pair `MINI_KEYBOARD` from the
 computer. RGB lighting only runs while wired; it is turned off in wireless
 mode to save battery.
+
+The tray agent talks to the pad through Windows Raw Input (keyboard device
+paths `VID_1189&PID_8840` or Bluetooth `05AC:022C`) and adds actions with
+`SendInput`; brightness uses DDC/CI. It works on both USB and Bluetooth.
 
 Vendor manual (PDF):
 <https://ae-pic-a1.aliexpress-media.com/kf/S13bc42272d6e4317b6c1bea82a701882m.pdf>
@@ -62,7 +71,7 @@ Slots 13–15 are unused by this 12-key model.
 
 ## Setup
 
-Requires Python 3.10+ and the `hidapi` wheel:
+Requires Python 3.10+, `hidapi` (for `mpad.py`) and Pillow (for the tray icon):
 
 ```sh
 python -m pip install -r requirements.txt
@@ -93,11 +102,91 @@ recorded bindings:
 python mpad.py apply backups/factory-CD70134330383836.json
 ```
 
+## Tray app and software modes
+
+The firmware has no command to read or set the active hardware layer; the
+side Layer button only changes an index on the MCU that the PC cannot see.
+So a tray icon cannot truthfully mirror the hardware layer. Instead:
+
+* `signal-keymap.json` programs every hardware layer with the same phantom-key
+  signals (F13–F23 for `k1`–`k11`; F24 followed by a token for `k12` and the
+  nine knob actions). The pad is flashed **once per signal-map revision**.
+* `tray.py` owns the three modes. Raw Input events from the pad are decoded
+  back to controls and turned into actions for the active mode.
+* Hovering the tray icon shows the current mode's cheat sheet. Left-clicking
+  cycles modes; `Ctrl+Alt+Space` also cycles. Right-click opens the menu
+  (`Layer 1/2/3`, `Show cheat sheet`, `Open settings…`, `Reprogram pad for
+  modes (USB)…`, `Start with Windows`, `Quit`).
+* The mode is persisted in `.tray-state.json` and survives restarts.
+* New tray icons can be hidden in the Windows 11 overflow (`^`) area. Drag the
+  blue **1** icon from there onto the taskbar once (or enable it in Taskbar
+  settings) so it is always visible.
+
+Run the tray agent:
+
+```sh
+python tray.py            # normal launch (or pythonw tray.py)
+python tray.py --settings  # opens Settings (or focuses it in the running instance)
+python tray.py --flash-signals  # regenerate signal-keymap.json and write it to the pad over USB
+```
+
+The `Start with Windows` tray menu item creates or removes
+`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Macropad Tray.lnk`.
+
+### Reassigning keys and macros
+
+Open **Settings** from the tray menu (or `python tray.py --settings`). Pick
+the editing layer, click any of the 12 keys or 9 knob actions, and choose:
+
+* **Shortcut** — type `ctrl+c`, `win+shift+s`, etc., or press **Record…**
+* **Macro** — comma-separated shortcuts plus an optional inter-step delay
+* **Media** — volume, playback, brightness, browser, calculator…
+* **Mouse** — click, wheel delta, move or drag with optional modifiers
+* **Text** — up to 18 US-layout characters
+* **None** — clear the control
+
+OK writes `keymap.json` atomically and takes effect on the next key press; no
+USB reflash is needed. Reassigning in the tray only edits the host mapping;
+the device's signal map stays unchanged. The **Use this layer now** button
+changes the active mode from Settings.
+
+### What changed on the hardware
+
+* The physical Layer button no longer changes modes in tray mode. All three
+  hardware layers hold the same signal map, so its only visible effect is the
+  three layer indicator LEDs and the RGB backlight staying blue.
+* Phantom F13–F24 keys also reach the foreground application. Windows apps
+  practically never bind F13–F24, and the agent filters Raw Input to the
+  pad's own HID paths (no global keyboard hook). If an application reacts to
+  them, tell me and a suppress-only hook can be added.
+* `keymap.json` is now the **host** mapping. `hardware-keymap.json` preserves
+  the previous native three-layer mapping. To go back to hardware layers:
+
+  ```sh
+  # Quit the tray agent first, then plug in USB:
+  python mpad.py apply hardware-keymap.json
+  ```
+
+  That makes the pad behave as a standalone configurable macropad again
+  (Layer button switches modes; tray agent no longer drives it).
+
+### Limits
+
+* The tray agent must be running in tray mode; if it is not, the pad only
+  emits phantom F-keys and does nothing useful. Use `Start with Windows`.
+* SendInput does not synthesize `Ctrl+Alt+Del`.
+* Brightness uses DDC/CI (`SetMonitorBrightness`) and works on monitors that
+  support it; it is ignored when no DDC/CI monitor responds.
+  `media:brightness_up/down` only works via the tray agent; native mpad mode
+  sends the raw HID consumer usage instead.
+* macOS/Windows sleep/power/record/eject consumer usages have no SendInput
+  mapping and are rejected if assigned to a tray-mode control.
+
 ## Keymap format
 
-See `keymap.json` for the complete default three-layer layout. Layers 1–3 are
-switched from the Layer button on the case; the colour of the backlight changes
-with the layer (`blue` / `cyan` / `purple` in the default keymap).
+See `keymap.json` for the complete default three-layer layout. In tray mode
+these are the host mappings for the tray agent; in native mode they are the
+three hardware layers selected by the Layer button.
 
 ### Control bindings
 
@@ -160,6 +249,9 @@ confirmed against this unit's firmware behaviour):
 Firmware renders white for colour code 0 even in modes other than `steady`;
 modes 6+ do nothing. LED state is **write-only** (`0xFA` does not return it),
 cannot be verified by read-back, and is disabled while on Bluetooth.
+In tray mode all three hardware layers are set to steady blue in
+`signal-keymap.json`; the `led` fields inside `keymap.json` are not written to
+the pad.
 
 ### Limits and firmware notes
 
@@ -189,8 +281,10 @@ cannot be verified by read-back, and is disabled while on Bluetooth.
 | 2 Media | cyan | prev, play/pause, next, stop, mute, vol−, vol+, brightness−, brightness+, calculator, back, forward | volume; track controls; scroll / middle-click / scroll |
 | 3 Navigation | purple | Home, End, PgUp, PgDn, ←, ↑, ↓, →, Backspace, Delete, Enter, Esc | prev tab / close tab / next tab; ↑ / Enter / ↓; ← / Home / → |
 
-Edit `keymap.json` to taste, run `python mpad.py apply keymap.json --dry-run`,
-then `apply` and `verify`.
+Edit `keymap.json` to taste. In tray mode changes are picked up by the Settings
+editor; after a manual file edit use **Reload** in Settings or restart the tray
+agent. In native mode run `python mpad.py apply keymap.json --dry-run`, then
+`apply` and `verify`.
 
 The three knobs are numbered top to bottom. The factory configuration mapped
 keys to `a`..`l` and knobs to digits `1`..`9`; that mapping is preserved in the
@@ -231,14 +325,20 @@ python -m unittest discover -s tests -v
 ```
 
 The unit tests cover key parsing, config validation, record encoding/decoding,
-the mouse read-back quirk, LED codes and round-tripping. Hardware commands are
-run manually with the pad attached via USB-C.
+the mouse read-back quirk, LED codes, round-tripping, phantom-signal decoding,
+action compilation and keymap persistence. Hardware commands are run manually
+with the pad attached via USB-C.
 
 ## Files
 
 | Path | Purpose |
 |---|---|
 | `mpad.py` | CLI and protocol implementation (stdlib + `hidapi`) |
-| `keymap.json` | default three-layer keymap |
+| `keymap.json` | host three-layer mapping used by the tray agent (and native `mpad.py apply` config) |
+| `hardware-keymap.json` | the native three-layer mapping to restore hardware Layer-button behaviour |
+| `signal-keymap.json` | generated phantom-key map flashed to all three hardware layers for tray mode |
+| `tray.py` | Windows tray icon, Raw Input listener, hover cheat sheet, settings UI and editor |
+| `tray_signals.py` | phantom-signal map and F24-prefix decoder |
+| `tray_actions.py` | binding compiler, SendInput executor, DDC/CI brightness and pretty labels |
 | `backups/factory-CD70134330383836.json` | raw and decoded backup of the factory configuration taken before programming |
-| `tests/test_mpad.py` | hardware-free unit tests |
+| `tests/test_mpad.py`, `tests/test_tray.py` | hardware-free unit tests |
